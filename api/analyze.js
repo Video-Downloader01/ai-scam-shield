@@ -1,24 +1,29 @@
 // Vercel Serverless Function: /api/analyze.js
-// Auto-Discovering Multi-Model Gemini AI Engine + Server-Side IP-Safe Link Tracer + Anti-Spam Rate Limiter
+// Ultra-Fast Parallel-Racing Multi-Model Gemini AI Engine (1-3s target)
+// + Server-Side IP-Safe Link Tracer + Anti-Spam Rate Limiter
 
 const rateMap = new Map();
 const WINDOW_MS = 60 * 1000;
-const MAX_REQ_PER_MIN = 15;
+const MAX_REQ_PER_MIN = 20;
 
-// Static priority fallback list (used if live model discovery is temporarily unavailable)
-const STATIC_PRIORITY_MODELS = [
+// Verified fast-first priority pool (no cold-start blocking delay!)
+const FAST_PRIORITY_MODELS = [
   'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
   'gemini-3-flash-preview',
-  'gemini-2.5-pro',
-  'gemini-2.0-flash',
-  'gemini-2.0-flash-lite',
-  'gemini-flash-latest'
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash'
 ];
 
 let cachedModels = null;
 let cachedModelsAt = 0;
-const MODEL_CACHE_MS = 10 * 60 * 1000;
+let lastFastModel = null;
+const MODEL_CACHE_MS = 15 * 60 * 1000;
 
 const TRUSTED_DOMAINS = [
   'gov.in', 'nic.in', 'rbi.org.in', 'sbi.co.in', 'onlinesbi.sbi',
@@ -59,9 +64,9 @@ async function safeTraceUrl(rawUrl) {
   let current = normalized;
   const hops = [current];
   try {
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2800);
+      const timer = setTimeout(() => controller.abort(), 1600);
       const res = await fetch(current, {
         method: 'HEAD',
         redirect: 'manual',
@@ -90,8 +95,8 @@ async function safeTraceUrl(rawUrl) {
   };
 }
 
-// Dynamically discover ALL working generateContent Gemini models available on this API key!
-async function getAvailableModels(apiKey) {
+// Discover live models (used for ?health=1 and background refresh, never blocks normal scans)
+async function discoverLiveModels(apiKey) {
   if (process.env.GEMINI_MODELS) {
     const custom = process.env.GEMINI_MODELS.split(',').map(m => m.trim()).filter(Boolean);
     if (custom.length > 0) return { models: custom, keyError: null };
@@ -103,7 +108,7 @@ async function getAvailableModels(apiKey) {
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 4000);
     const resp = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
       { signal: controller.signal }
@@ -122,15 +127,16 @@ async function getAvailableModels(apiKey) {
         .map(m => m.name.replace(/^models\//, ''))
         .filter(name => /^gemini-/i.test(name) && !/(embedding|aqa|tts|image|audio|robotics|computer-use)/i.test(name));
 
-      // Sort: prefer newest flash models first, then flash-lite, then pro
+      // Score for SPEED + ACCURACY: flash-lite & 2.5-flash first!
       const scoreModel = (name) => {
         let s = 0;
-        if (/flash/i.test(name)) s += 50;
-        if (/lite/i.test(name)) s -= 5;
-        if (/3\./i.test(name) || /gemini-3-/i.test(name)) s += 30;
-        else if (/2\.5/i.test(name)) s += 25;
-        else if (/2\.0/i.test(name)) s += 15;
-        if (/preview|exp/i.test(name)) s -= 3;
+        if (/flash-lite/i.test(name)) s += 70;
+        else if (/2\.5-flash$/i.test(name)) s += 68;
+        else if (/flash/i.test(name)) s += 55;
+        if (/3\./i.test(name)) s += 20;
+        else if (/2\.5/i.test(name)) s += 18;
+        else if (/2\.0/i.test(name)) s += 10;
+        if (/preview|exp/i.test(name)) s -= 10;
         return s;
       };
       all.sort((a, b) => scoreModel(b) - scoreModel(a));
@@ -142,38 +148,52 @@ async function getAvailableModels(apiKey) {
       }
     }
   } catch {
-    // Fall back to static list
+    // Fall back to static fast pool
   }
 
-  return { models: STATIC_PRIORITY_MODELS, keyError: null };
+  return { models: FAST_PRIORITY_MODELS, keyError: null };
+}
+
+function getFastModelPool() {
+  const base = cachedModels && cachedModels.length > 0 ? [...cachedModels] : [...FAST_PRIORITY_MODELS];
+  if (lastFastModel) {
+    const idx = base.indexOf(lastFastModel);
+    if (idx > 0) {
+      base.splice(idx, 1);
+      base.unshift(lastFastModel);
+    } else if (idx === -1) {
+      base.unshift(lastFastModel);
+    }
+  }
+  return base;
 }
 
 const SYSTEM_PROMPT = `You are "AI Scam Shield", India's most accurate, balanced cyber-safety analyst.
-Your #1 rule: BE FAIR AND ACCURATE. NEVER falsely call a legitimate/real message, normal personal chat, official bank alert, genuine website, or safe PDF/photo a scam!
-At the same time, catch EVERY real Indian scam tactic (including subtle/new ones in Hindi, Hinglish, or English):
+RULE #1: BE FAIR AND ACCURATE. NEVER falsely flag a legitimate real message, normal personal chat, genuine bank debit/credit SMS (without phishing link), real delivery OTP, official website, or safe PDF/photo as a scam!
+At the same time, catch EVERY real Indian scam tactic (Hindi, Hinglish, or English):
 - WhatsApp .APK malware disguised as Shaadi Card, Traffic Challan, RTO, PM Kisan, KYC, Bank App
 - Fake Part-Time / YouTube Like / Telegram Prepaid Task scams
-- Fake Electricity ("raat 9 baje bijli kat jayegi"), Gas, or SIM block panic threats with personal mobile numbers
+- Fake Electricity ("bijli kat jayegi"), Gas, or SIM block panic threats with personal mobile numbers
 - Digital Arrest / Fake Police / CBI / Customs / FedEx parcel video-call threats
 - Fake Govt / Indian Army / Agniveer / SSC / Railway selection or registration fee demands
-- Bank KYC / PAN block / UPI PIN collect request ("enter PIN to receive money") / AnyDesk / QuickSupport remote-access traps
+- Bank KYC / PAN block / UPI PIN collect request ("enter PIN to receive money") / AnyDesk / QuickSupport traps
 - Fake payment screenshots, lottery/KBC, crypto/paisa-double schemes, phishing domains (.xyz, .top, lookalike bank URLs)
 
 Scoring calibration:
-- 0 to 25 => verdict: "SAFE" (Legitimate real message, normal human chat, verified official alert/domain, safe PDF/image with no scam signals)
-- 26 to 64 => verdict: "SUSPICIOUS" (Unverified claim, unknown shortened link, mild urgency, or missing proof — needs caution)
-- 65 to 99 => verdict: "SCAM" (Clear fraud indicators, .apk lure, fake fee/OTP/PIN/remote-app demand, phishing domain, impersonation threat)
+- 0 to 25 => verdict: "SAFE"
+- 26 to 64 => verdict: "SUSPICIOUS"
+- 65 to 99 => verdict: "SCAM"
 
-Return ONLY a raw JSON object (no markdown fences, no extra text) with this exact schema:
+Return ONLY raw JSON (no markdown, no extra text):
 {
   "risk_score": 10,
   "verdict": "SAFE",
   "category": "Normal Chat",
-  "hindi_summary": "2 crisp sentences in simple natural Hinglish explaining clearly WHY it is Safe, Suspicious, or Scam",
+  "hindi_summary": "1-2 crisp sentences in simple Hinglish explaining WHY it is Safe, Suspicious, or Scam",
   "reasons": [
-    {"level": "safe", "text": "clear point in simple Hinglish"}
+    {"level": "safe", "text": "short clear point in simple Hinglish"}
   ],
-  "safe_action": "1 crisp practical next step in simple Hinglish"
+  "safe_action": "1 short practical next step in simple Hinglish"
 }`;
 
 function smartFallback(mode, content, linkMeta, fileMeta) {
@@ -281,70 +301,110 @@ function extractJsonObject(text) {
   return JSON.parse(cleaned.slice(start, end + 1));
 }
 
-async function callGeminiAuto(apiKey, userParts) {
-  const { models, keyError } = await getAvailableModels(apiKey);
-  if (keyError) return { errorHint: keyError };
-
-  let lastStatus = null;
-  for (const modelName of models) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 9500);
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-            contents: [{ role: 'user', parts: userParts }],
-            generationConfig: {
-              temperature: 0.15,
-              responseMimeType: 'application/json'
-            }
-          })
-        }
-      );
+async function querySingleModel(apiKey, modelName, userParts, timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
       clearTimeout(timer);
+      throw new Error('Aborted');
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
 
-      if (!resp.ok) {
-        lastStatus = `${modelName}:${resp.status}`;
-        if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
-          const msg = await resp.text().catch(() => '');
-          if (/API_KEY_INVALID|API key not valid/i.test(msg)) {
-            return { errorHint: 'Invalid GEMINI_API_KEY in Vercel' };
-          }
-        }
-        continue;
+  try {
+    const generationConfig = {
+      temperature: 0.1,
+      maxOutputTokens: 380,
+      responseMimeType: 'application/json'
+    };
+
+    // Disable hidden thinking delay on 2.5-flash models so they answer in ~1s instead of ~12s!
+    if (/^gemini-2\.5-flash/i.test(modelName)) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents: [{ role: 'user', parts: userParts }],
+          generationConfig
+        })
       }
+    );
 
-      const data = await resp.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      if (!rawText) continue;
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      const err = new Error(`${modelName}:${resp.status}`);
+      if ((resp.status === 400 || resp.status === 401 || resp.status === 403) && /API_KEY_INVALID|API key not valid/i.test(errText)) {
+        err.fatalKey = true;
+      }
+      throw err;
+    }
 
-      const parsed = extractJsonObject(rawText);
-      return { parsed, usedModel: modelName };
-    } catch {
-      continue;
+    const data = await resp.json();
+    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    if (!rawText) throw new Error(`${modelName}:empty`);
+
+    const parsed = extractJsonObject(rawText);
+    return { parsed, usedModel: modelName };
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+// Race models in parallel batches of 2 => first valid JSON response wins in 1-3 seconds!
+async function callGeminiFastRace(apiKey, userParts, isImageMode) {
+  const pool = getFastModelPool();
+  const batchTimeout = isImageMode ? 7500 : 5000;
+  let lastError = null;
+
+  for (let i = 0; i < Math.min(pool.length, 6); i += 2) {
+    const batch = pool.slice(i, i + 2);
+    const raceCancel = new AbortController();
+
+    try {
+      const winner = await Promise.any(
+        batch.map(m => querySingleModel(apiKey, m, userParts, batchTimeout, raceCancel.signal))
+      );
+      raceCancel.abort(); // Cancel the slower sibling immediately
+      lastFastModel = winner.usedModel;
+      return winner;
+    } catch (aggErr) {
+      raceCancel.abort();
+      const errs = aggErr?.errors || [aggErr];
+      if (errs.some(e => e?.fatalKey)) {
+        return { errorHint: 'Invalid GEMINI_API_KEY in Vercel' };
+      }
+      lastError = errs.map(e => e?.message).filter(Boolean).join(', ');
     }
   }
-  return { errorHint: lastStatus ? `Models Busy (${lastStatus})` : 'Models Timeout' };
+
+  return { errorHint: lastError ? `Models Busy (${lastError.slice(0, 60)})` : 'Models Timeout' };
 }
 
 export default async function handler(req, res) {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const startedAt = Date.now();
 
-  // Quick Health Check endpoint: GET /api/analyze?health=1
+  // Health Check: GET /api/analyze?health=1
   if (req.method === 'GET') {
     if (!apiKey) {
       return res.status(200).json({ ok: false, keyConfigured: false, message: 'GEMINI_API_KEY not found in Vercel Environment Variables. Add it & Redeploy!' });
     }
-    const { models, keyError } = await getAvailableModels(apiKey);
+    const { models, keyError } = await discoverLiveModels(apiKey);
     return res.status(200).json({
       ok: !keyError && models.length > 0,
       keyConfigured: true,
       activeModels: models,
+      fastestCached: lastFastModel,
       keyError
     });
   }
@@ -355,7 +415,7 @@ export default async function handler(req, res) {
 
   const ip = (req.headers['x-forwarded-for'] || 'unknown').split(',')[0].trim();
   if (isRateLimited(ip)) {
-    return res.status(429).json({ error: 'Thoda ruko bhai! 1 minute mein max 15 scans allowed hain.' });
+    return res.status(429).json({ error: 'Thoda ruko bhai! 1 minute mein max 20 scans allowed hain.' });
   }
 
   try {
@@ -380,27 +440,29 @@ export default async function handler(req, res) {
     if (mode === 'photo' && imageBase64) {
       userParts.push({ inlineData: { mimeType: imageMime, data: imageBase64 } });
       userParts.push({
-        text: `Analyze this uploaded Indian screenshot/photo carefully. Read ALL text (Hindi, Hinglish, English), check if it is a REAL/LEGITIMATE screenshot (normal chat, genuine bill, real order, real bank SMS) OR a SCAM (fake job offer, fake payment screenshot, WhatsApp .apk card, Digital Arrest, phishing QR/link). Return strict JSON.`
+        text: `Analyze this Indian screenshot/photo. Read all text (Hindi, Hinglish, English) and accurately judge if it is REAL/SAFE (normal chat, genuine bill, real order, real bank SMS) OR a SCAM (fake job, fake payment screenshot, WhatsApp .apk, Digital Arrest, phishing QR/link). Return strict JSON.`
       });
     } else if (mode === 'link') {
       userParts.push({
-        text: `Analyze this URL safely for an Indian user.\nRaw URL: ${content}\nServer-Side Safe Trace Metadata: ${JSON.stringify(linkMeta)}\nDetermine accurately if this is a REAL legitimate website (return SAFE, 0-20) or a PHISHING / IP-GRABBER / MALWARE SCAM link. Return strict JSON.`
+        text: `Analyze this URL for an Indian user.\nRaw URL: ${content}\nSafe Trace Metadata: ${JSON.stringify(linkMeta)}\nJudge accurately if it is a REAL legitimate website (SAFE, 0-20) or PHISHING/MALWARE/IP-GRABBER. Return strict JSON.`
       });
     } else if (mode === 'apk') {
       userParts.push({
-        text: `Analyze this file/APK received by an Indian user.\nFilename/Details: ${content}\nFile Magic-Byte Metadata: ${JSON.stringify(fileMeta || {})}\nAccurately judge if this is a SAFE normal document/file OR a dangerous WhatsApp .APK malware / disguised double-extension virus. Return strict JSON.`
+        text: `Analyze this file/APK for an Indian user.\nFilename/Details: ${content}\nMagic-Byte Metadata: ${JSON.stringify(fileMeta || {})}\nJudge accurately if SAFE normal document OR dangerous WhatsApp .APK/disguised malware. Return strict JSON.`
       });
     } else {
       userParts.push({
-        text: `Analyze this message received by an Indian user:\n"""${content.slice(0, 3000)}"""\nAccurately distinguish whether this is a REAL/SAFE message (normal personal chat, genuine bank credit/debit SMS without phishing link, real delivery OTP) OR a SCAM/FRAUD. Return strict JSON.`
+        text: `Analyze this message for an Indian user:\n"""${content.slice(0, 2500)}"""\nAccurately judge if REAL/SAFE (normal chat, genuine bank alert without phishing link, real OTP) OR SCAM/FRAUD. Return strict JSON.`
       });
     }
 
-    const aiResult = await callGeminiAuto(apiKey, userParts);
+    const aiResult = await callGeminiFastRace(apiKey, userParts, mode === 'photo');
+    const sec = ((Date.now() - startedAt) / 1000).toFixed(1);
+
     if (!aiResult || !aiResult.parsed) {
       return res.status(200).json({
         ...smartFallback(mode, content, linkMeta, fileMeta),
-        engine: `Backup Shield (${aiResult?.errorHint || 'AI Unavailable'})`
+        engine: `Backup Shield (${aiResult?.errorHint || 'AI Unavailable'} • ${sec}s)`
       });
     }
 
@@ -413,7 +475,7 @@ export default async function handler(req, res) {
       reasons: Array.isArray(parsed.reasons) ? parsed.reasons : [],
       safe_action: parsed.safe_action || 'Hamesha official source se verify karein.',
       link_meta: linkMeta,
-      engine: `Real-Time AI (${usedModel})`
+      engine: `Real-Time AI (${usedModel} • ${sec}s)`
     });
   } catch {
     const { mode = 'message', content = '', fileMeta = null } = req.body || {};
