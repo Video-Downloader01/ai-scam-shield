@@ -1,0 +1,9 @@
+{
+  "name": "ai-scam-shield-india",
+  "version": "1.0.0",
+  "private": true,
+  "description": "100% Free, Zero-Login, IP-Safe Real AI Scam Detector for India by Unseen Agniveer",
+  "scripts": {
+    "dev": "vercel dev"
+  }
+}
