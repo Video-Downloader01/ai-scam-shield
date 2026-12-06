@@ -1,19 +1,24 @@
 // Vercel Serverless Function: /api/analyze.js
-// Multi-Model Resilient Gemini AI Engine + Server-Side IP-Safe Link Tracer + Anti-Spam Rate Limiter
+// Auto-Discovering Multi-Model Gemini AI Engine + Server-Side IP-Safe Link Tracer + Anti-Spam Rate Limiter
 
 const rateMap = new Map();
 const WINDOW_MS = 60 * 1000;
-const MAX_REQ_PER_MIN = 12;
+const MAX_REQ_PER_MIN = 15;
 
-// Automatic Model Fallback Chain:
-// Agar pehla model busy (429/503) ya unavailable (404) ho, toh automatically agla model try hoga!
-const DEFAULT_MODELS = [
+// Static priority fallback list (used if live model discovery is temporarily unavailable)
+const STATIC_PRIORITY_MODELS = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-2.5-pro',
   'gemini-2.0-flash',
   'gemini-2.0-flash-lite',
-  'gemini-1.5-flash'
+  'gemini-flash-latest'
 ];
+
+let cachedModels = null;
+let cachedModelsAt = 0;
+const MODEL_CACHE_MS = 10 * 60 * 1000;
 
 const TRUSTED_DOMAINS = [
   'gov.in', 'nic.in', 'rbi.org.in', 'sbi.co.in', 'onlinesbi.sbi',
@@ -85,6 +90,64 @@ async function safeTraceUrl(rawUrl) {
   };
 }
 
+// Dynamically discover ALL working generateContent Gemini models available on this API key!
+async function getAvailableModels(apiKey) {
+  if (process.env.GEMINI_MODELS) {
+    const custom = process.env.GEMINI_MODELS.split(',').map(m => m.trim()).filter(Boolean);
+    if (custom.length > 0) return { models: custom, keyError: null };
+  }
+
+  if (cachedModels && Date.now() - cachedModelsAt < MODEL_CACHE_MS) {
+    return { models: cachedModels, keyError: null };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+
+    if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+      const errBody = await resp.text().catch(() => '');
+      return { models: [], keyError: `API Key Rejected (${resp.status}): ${errBody.slice(0, 120)}` };
+    }
+
+    if (resp.ok) {
+      const data = await resp.json();
+      const all = (data.models || [])
+        .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+        .map(m => m.name.replace(/^models\//, ''))
+        .filter(name => /^gemini-/i.test(name) && !/(embedding|aqa|tts|image|audio|robotics|computer-use)/i.test(name));
+
+      // Sort: prefer newest flash models first, then flash-lite, then pro
+      const scoreModel = (name) => {
+        let s = 0;
+        if (/flash/i.test(name)) s += 50;
+        if (/lite/i.test(name)) s -= 5;
+        if (/3\./i.test(name) || /gemini-3-/i.test(name)) s += 30;
+        else if (/2\.5/i.test(name)) s += 25;
+        else if (/2\.0/i.test(name)) s += 15;
+        if (/preview|exp/i.test(name)) s -= 3;
+        return s;
+      };
+      all.sort((a, b) => scoreModel(b) - scoreModel(a));
+
+      if (all.length > 0) {
+        cachedModels = all.slice(0, 8);
+        cachedModelsAt = Date.now();
+        return { models: cachedModels, keyError: null };
+      }
+    }
+  } catch {
+    // Fall back to static list
+  }
+
+  return { models: STATIC_PRIORITY_MODELS, keyError: null };
+}
+
 const SYSTEM_PROMPT = `You are "AI Scam Shield", India's most accurate, balanced cyber-safety analyst.
 Your #1 rule: BE FAIR AND ACCURATE. NEVER falsely call a legitimate/real message, normal personal chat, official bank alert, genuine website, or safe PDF/photo a scam!
 At the same time, catch EVERY real Indian scam tactic (including subtle/new ones in Hindi, Hinglish, or English):
@@ -101,16 +164,16 @@ Scoring calibration:
 - 26 to 64 => verdict: "SUSPICIOUS" (Unverified claim, unknown shortened link, mild urgency, or missing proof — needs caution)
 - 65 to 99 => verdict: "SCAM" (Clear fraud indicators, .apk lure, fake fee/OTP/PIN/remote-app demand, phishing domain, impersonation threat)
 
-Return ONLY valid JSON (no markdown fences) with this exact schema:
+Return ONLY a raw JSON object (no markdown fences, no extra text) with this exact schema:
 {
-  "risk_score": <integer 0-99>,
-  "verdict": "SAFE" | "SUSPICIOUS" | "SCAM",
-  "category": "<short 2-4 word label, e.g. Genuine Bank Alert, Normal Chat, Fake Job Scam, .APK Virus Trap, Phishing Link>",
-  "hindi_summary": "<2 crisp sentences in simple natural Hinglish explaining clearly WHY it is Safe, Suspicious, or Scam>",
+  "risk_score": 10,
+  "verdict": "SAFE",
+  "category": "Normal Chat",
+  "hindi_summary": "2 crisp sentences in simple natural Hinglish explaining clearly WHY it is Safe, Suspicious, or Scam",
   "reasons": [
-    {"level": "safe" | "warn" | "danger", "text": "<clear point in simple Hinglish>"}
+    {"level": "safe", "text": "clear point in simple Hinglish"}
   ],
-  "safe_action": "<1 crisp practical next step in simple Hinglish>"
+  "safe_action": "1 crisp practical next step in simple Hinglish"
 }`;
 
 function smartFallback(mode, content, linkMeta, fileMeta) {
@@ -210,17 +273,23 @@ function smartFallback(mode, content, linkMeta, fileMeta) {
   };
 }
 
-async function callGeminiWithFallback(apiKey, userParts) {
-  // Optional custom comma-separated model list from Vercel Env var GEMINI_MODELS
-  const customModels = process.env.GEMINI_MODELS
-    ? process.env.GEMINI_MODELS.split(',').map(m => m.trim()).filter(Boolean)
-    : [];
-  const modelChain = customModels.length > 0 ? customModels : DEFAULT_MODELS;
+function extractJsonObject(text) {
+  const cleaned = text.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end === -1) throw new Error('No JSON');
+  return JSON.parse(cleaned.slice(start, end + 1));
+}
 
-  for (const modelName of modelChain) {
+async function callGeminiAuto(apiKey, userParts) {
+  const { models, keyError } = await getAvailableModels(apiKey);
+  if (keyError) return { errorHint: keyError };
+
+  let lastStatus = null;
+  for (const modelName of models) {
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 9000);
+      const timer = setTimeout(() => controller.abort(), 9500);
       const resp = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
@@ -228,7 +297,7 @@ async function callGeminiWithFallback(apiKey, userParts) {
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
           body: JSON.stringify({
-            system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+            systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
             contents: [{ role: 'user', parts: userParts }],
             generationConfig: {
               temperature: 0.15,
@@ -240,7 +309,13 @@ async function callGeminiWithFallback(apiKey, userParts) {
       clearTimeout(timer);
 
       if (!resp.ok) {
-        // 404 (unavailable), 429 (rate limit), 503 (busy) -> immediately try next model!
+        lastStatus = `${modelName}:${resp.status}`;
+        if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+          const msg = await resp.text().catch(() => '');
+          if (/API_KEY_INVALID|API key not valid/i.test(msg)) {
+            return { errorHint: 'Invalid GEMINI_API_KEY in Vercel' };
+          }
+        }
         continue;
       }
 
@@ -248,30 +323,43 @@ async function callGeminiWithFallback(apiKey, userParts) {
       const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
       if (!rawText) continue;
 
-      const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-      const parsed = JSON.parse(cleaned);
+      const parsed = extractJsonObject(rawText);
       return { parsed, usedModel: modelName };
     } catch {
-      // Timeout or parse error -> silently continue to next model
       continue;
     }
   }
-  return null;
+  return { errorHint: lastStatus ? `Models Busy (${lastStatus})` : 'Models Timeout' };
 }
 
 export default async function handler(req, res) {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+
+  // Quick Health Check endpoint: GET /api/analyze?health=1
+  if (req.method === 'GET') {
+    if (!apiKey) {
+      return res.status(200).json({ ok: false, keyConfigured: false, message: 'GEMINI_API_KEY not found in Vercel Environment Variables. Add it & Redeploy!' });
+    }
+    const { models, keyError } = await getAvailableModels(apiKey);
+    return res.status(200).json({
+      ok: !keyError && models.length > 0,
+      keyConfigured: true,
+      activeModels: models,
+      keyError
+    });
+  }
+
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
   const ip = (req.headers['x-forwarded-for'] || 'unknown').split(',')[0].trim();
   if (isRateLimited(ip)) {
-    return res.status(429).json({ error: 'Thoda ruko bhai! 1 minute mein max 12 scans allowed hain.' });
+    return res.status(429).json({ error: 'Thoda ruko bhai! 1 minute mein max 15 scans allowed hain.' });
   }
 
   try {
     const { mode = 'message', content = '', imageBase64 = null, imageMime = 'image/jpeg', fileMeta = null } = req.body || {};
-
     if (!content && !imageBase64) {
       return res.status(400).json({ error: 'Koi message, link, file ya photo toh daalo!' });
     }
@@ -281,17 +369,16 @@ export default async function handler(req, res) {
       linkMeta = await safeTraceUrl(content.trim());
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       return res.status(200).json({
         ...smartFallback(mode, content, linkMeta, fileMeta),
-        engine: 'Backup Shield (Set GEMINI_API_KEY in Vercel)'
+        engine: 'Backup Shield (Add GEMINI_API_KEY in Vercel & Redeploy)'
       });
     }
 
     const userParts = [];
     if (mode === 'photo' && imageBase64) {
-      userParts.push({ inline_data: { mime_type: imageMime, data: imageBase64 } });
+      userParts.push({ inlineData: { mimeType: imageMime, data: imageBase64 } });
       userParts.push({
         text: `Analyze this uploaded Indian screenshot/photo carefully. Read ALL text (Hindi, Hinglish, English), check if it is a REAL/LEGITIMATE screenshot (normal chat, genuine bill, real order, real bank SMS) OR a SCAM (fake job offer, fake payment screenshot, WhatsApp .apk card, Digital Arrest, phishing QR/link). Return strict JSON.`
       });
@@ -309,11 +396,11 @@ export default async function handler(req, res) {
       });
     }
 
-    const aiResult = await callGeminiWithFallback(apiKey, userParts);
-    if (!aiResult) {
+    const aiResult = await callGeminiAuto(apiKey, userParts);
+    if (!aiResult || !aiResult.parsed) {
       return res.status(200).json({
         ...smartFallback(mode, content, linkMeta, fileMeta),
-        engine: 'Backup Shield Engine (All AI Models Busy)'
+        engine: `Backup Shield (${aiResult?.errorHint || 'AI Unavailable'})`
       });
     }
 

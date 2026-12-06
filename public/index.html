@@ -58,7 +58,9 @@
     .brand-title {
       font-size: 1.65rem; font-weight: 900; letter-spacing: -0.02em;
       background: linear-gradient(90deg, #ffffff 20%, #34d399 100%);
-      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
     }
     .trust-strip {
       display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 6px;
@@ -303,7 +305,6 @@
       });
     });
 
-    // Compress uploaded screenshot to clean JPEG (<=1024px) for ultra-fast Gemini Vision scan
     document.getElementById('photoInput').addEventListener('change', (e) => {
       const file = e.target.files[0];
       if (!file) return;
@@ -332,15 +333,14 @@
       reader.readAsDataURL(file);
     });
 
-    // Read ONLY first 4 magic bytes of a dropped file (never executes!) to catch disguised .apk/.exe
     document.getElementById('rawFileInput').addEventListener('change', async (e) => {
       const file = e.target.files[0];
       if (!file) return;
       document.getElementById('apkInput').value = file.name;
       const buf = await file.slice(0, 4).arrayBuffer();
       const bytes = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
-      const isZipApk = bytes === '504b0304'; // PK\x03\x04 (ZIP / APK header)
-      const isPdf = bytes === '25504446';    // %PDF
+      const isZipApk = bytes === '504b0304';
+      const isPdf = bytes === '25504446';
       const extLower = file.name.toLowerCase();
       const magicMismatch = (extLower.endsWith('.pdf') && isZipApk) || ((extLower.endsWith('.jpg') || extLower.endsWith('.png')) && isZipApk);
       inspectedFileMeta = { name: file.name, sizeBytes: file.size, headerHex: bytes, isZipApk, isPdf, magicMismatch };
